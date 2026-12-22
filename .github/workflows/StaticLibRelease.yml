@@ -110,9 +110,32 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  headers:
+    name: Headers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Package
+        shell: bash
+        run: |
+          .github/static_lib/ci.sh describe
+          .github/static_lib/ci.sh headers dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libduckdb-headers
+          path: |
+            dist/libduckdb-headers.zip
+            dist/libduckdb-headers.zip.sha256
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: build
+    needs: [build, headers]
     if: github.event_name == 'push' || inputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -120,7 +143,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: libduckdb-static-*
+          pattern: libduckdb-*
           path: dist
           merge-multiple: true
 
@@ -148,7 +171,10 @@ jobs:
               "- git describe: $GIT_DESCRIBE" \
               "- Workflow run: $RUN_URL" \
               "" \
-              "Each zip file contains lib/, include/, and BUILD_INFO.txt." \
-              "BUILD_INFO.txt gives the defines and the system libraries that a consumer must use.")
+              "Each libduckdb-static zip file contains lib/, include/, and BUILD_INFO.txt." \
+              "BUILD_INFO.txt gives the defines and the system libraries that a consumer must use." \
+              "" \
+              "libduckdb-headers.zip contains only include/ and BUILD_INFO.txt." \
+              "The headers are the same as the headers in each libduckdb-static zip file.")
             gh release create "$RELEASE_TAG" dist/* --target "$COMMIT" --title "$RELEASE_TAG" --notes "$notes"
           fi

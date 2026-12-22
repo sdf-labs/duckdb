@@ -6,6 +6,7 @@
 #   ci.sh describe
 #   ci.sh build BUILD_DIR
 #   ci.sh package BUILD_DIR PLATFORM DIST_DIR
+#   ci.sh headers DIST_DIR
 #   ci.sh smoke-test PACKAGE_DIR BUILD_DIR
 set -euo pipefail
 shopt -s nullglob
@@ -74,6 +75,25 @@ cmd_build() {
 
 	cmake -S "$(native_path "$source_dir")" -B "$(native_path "$build_dir")" "${args[@]}"
 	cmake --build "$(native_path "$build_dir")" --target duckdb_static
+}
+
+# Print the BUILD_INFO.txt lines that identify the DuckDB source.
+source_info() {
+	local describe commit
+	describe=${OVERRIDE_GIT_DESCRIBE:-$(git -C "$source_dir" describe --tags --long --match 'v*.*.*')}
+	commit=$(git -C "$source_dir" rev-parse HEAD)
+	echo "git_describe=$describe"
+	echo "git_commit=$commit"
+}
+
+# Usage: zip_stage DIST_DIR NAME ENTRY...
+# Zip the entries of DIST_DIR/NAME into DIST_DIR/NAME.zip, and write the
+# SHA-256 of the zip file into DIST_DIR/NAME.zip.sha256.
+zip_stage() {
+	local dist_dir=$1 name=$2
+	shift 2
+	(cd "$dist_dir/$name" && cmake -E tar cf "../$name.zip" --format=zip "$@")
+	(cd "$dist_dir" && cmake -E sha256sum "$name.zip" >"$name.zip.sha256")
 }
 
 cmd_package() {
@@ -148,14 +168,10 @@ cmd_package() {
 	compiler_id=$(sed -n 's/^set(CMAKE_CXX_COMPILER_ID "\(.*\)")$/\1/p' "${compiler_files[0]}")
 	compiler_version=$(sed -n 's/^set(CMAKE_CXX_COMPILER_VERSION "\(.*\)")$/\1/p' "${compiler_files[0]}")
 
-	local describe commit
-	describe=${OVERRIDE_GIT_DESCRIBE:-$(git -C "$source_dir" describe --tags --long --match 'v*.*.*')}
-	commit=$(git -C "$source_dir" rev-parse HEAD)
-
 	cp -R "$source_dir/src/include" "$stage_dir/include"
-	cat >"$stage_dir/BUILD_INFO.txt" <<EOF
-git_describe=$describe
-git_commit=$commit
+	{
+		source_info
+		cat <<EOF
 platform=$platform
 library=lib/$library
 defines=$defines
@@ -163,11 +179,29 @@ system_libs=$system_libs
 extensions=${extensions[*]:-}
 compiler=$compiler_id $compiler_version
 EOF
+	} >"$stage_dir/BUILD_INFO.txt"
 	cat "$stage_dir/BUILD_INFO.txt"
 
-	(cd "$stage_dir" && cmake -E tar cf "../$name.zip" --format=zip BUILD_INFO.txt include lib)
-	(cd "$dist_dir" && cmake -E sha256sum "$name.zip" >"$name.zip.sha256")
+	zip_stage "$dist_dir" "$name" BUILD_INFO.txt include lib
 	ls -l "$output" "$dist_dir/$name.zip"
+}
+
+# The headers are the same for all platforms. Thus a release has one headers
+# zip file, and the consumers of the official DuckDB libraries can use it.
+cmd_headers() {
+	mkdir -p "$1"
+	local dist_dir name=libduckdb-headers
+	dist_dir=$(cd "$1" && pwd)
+	local stage_dir=$dist_dir/$name
+	rm -rf "$stage_dir" "$dist_dir/$name.zip" "$dist_dir/$name.zip.sha256"
+	mkdir -p "$stage_dir"
+
+	cp -R "$source_dir/src/include" "$stage_dir/include"
+	source_info >"$stage_dir/BUILD_INFO.txt"
+	cat "$stage_dir/BUILD_INFO.txt"
+
+	zip_stage "$dist_dir" "$name" BUILD_INFO.txt include
+	ls -l "$dist_dir/$name.zip"
 }
 
 cmd_smoke_test() {
@@ -196,6 +230,7 @@ case $command in
 describe) cmd_describe "$@" ;;
 build) cmd_build "$@" ;;
 package) cmd_package "$@" ;;
+headers) cmd_headers "$@" ;;
 smoke-test) cmd_smoke_test "$@" ;;
-*) fail "usage: ci.sh describe | build BUILD_DIR | package BUILD_DIR PLATFORM DIST_DIR | smoke-test PACKAGE_DIR BUILD_DIR" ;;
+*) fail "usage: ci.sh describe | build BUILD_DIR | package BUILD_DIR PLATFORM DIST_DIR | headers DIST_DIR | smoke-test PACKAGE_DIR BUILD_DIR" ;;
 esac
