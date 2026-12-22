@@ -155,10 +155,14 @@ jobs:
           COMMIT: ${{ needs.build.outputs.commit }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          tag_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null || true)
-          if [[ -n $tag_commit && $tag_commit != "$COMMIT" ]]; then
-            echo "::error::Tag $RELEASE_TAG points to $tag_commit, but this run built $COMMIT."
-            exit 1
+          # matching-refs gives an empty list for a missing tag. An API error stops the step.
+          tag_refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<<"$tag_refs"; then
+            tag_commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+            if [[ $tag_commit != "$COMMIT" ]]; then
+              echo "::error::Tag $RELEASE_TAG points to $tag_commit, but this run built $COMMIT."
+              exit 1
+            fi
           fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
