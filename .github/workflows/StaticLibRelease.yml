@@ -1,0 +1,150 @@
+name: Static library release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish, for example sdf-v1.4.5-1. If empty, the workflow only builds.'
+        type: string
+        default: ''
+  push:
+    tags:
+      - 'sdf-*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_name || inputs.release_tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    outputs:
+      git_describe: ${{ steps.version.outputs.git_describe }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-amd64
+            runner: windows-latest-8-cores
+            msvc_arch: x64
+          # - platform: windows-arm64
+          #   runner: windows-11-arm
+          #   msvc_arch: arm64
+          # - platform: linux-amd64
+          #   runner: ubuntu-latest
+          # - platform: linux-arm64
+          #   runner: ubuntu-24.04-arm
+          # - platform: osx-arm64
+          #   runner: macos-latest
+    steps:
+      - name: Check release tag
+        if: env.RELEASE_TAG != ''
+        shell: bash
+        run: |
+          if [[ $RELEASE_TAG != sdf-* ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' must start with 'sdf-'. DuckDB reads tags that match 'v*.*.*' as its version."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Exclude the workspace from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath "${{ github.workspace }}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Ninja
+        shell: bash
+        run: python -m pip install ninja
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Resolve DuckDB version
+        id: version
+        shell: bash
+        run: echo "git_describe=$(.github/static_lib/ci.sh describe)" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        shell: bash
+        env:
+          OVERRIDE_GIT_DESCRIBE: ${{ steps.version.outputs.git_describe }}
+        run: .github/static_lib/ci.sh build build/static
+
+      - name: Package
+        shell: bash
+        env:
+          OVERRIDE_GIT_DESCRIBE: ${{ steps.version.outputs.git_describe }}
+        run: .github/static_lib/ci.sh package build/static ${{ matrix.platform }} dist
+
+      - name: Smoke test
+        shell: bash
+        run: .github/static_lib/ci.sh smoke-test dist/libduckdb-static-${{ matrix.platform }} build/smoke
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libduckdb-static-${{ matrix.platform }}
+          path: |
+            dist/libduckdb-static-${{ matrix.platform }}.zip
+            dist/libduckdb-static-${{ matrix.platform }}.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.event_name == 'push' || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libduckdb-static-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GIT_DESCRIBE: ${{ needs.build.outputs.git_describe }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          tag_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null || true)
+          if [[ -n $tag_commit && $tag_commit != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $RELEASE_TAG points to $tag_commit, but this run built $GITHUB_SHA."
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            notes=$(printf '%s\n' \
+              "Static DuckDB libraries that contain the internal C++ symbols." \
+              "" \
+              "- Commit: $GITHUB_SHA" \
+              "- git describe: $GIT_DESCRIBE" \
+              "- Workflow run: $RUN_URL" \
+              "" \
+              "Each zip file contains lib/, include/, and BUILD_INFO.txt." \
+              "BUILD_INFO.txt gives the defines and the system libraries that a consumer must use.")
+            gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "$notes"
+          fi
