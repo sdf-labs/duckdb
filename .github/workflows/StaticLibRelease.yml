@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish, for example sdf-v1.4.5-1. If empty, the workflow only builds.'
+        description: 'Release tag to publish, for example dbt-v1.4.5-1. If empty, the workflow only builds.'
         type: string
         default: ''
   push:
     tags:
-      - 'sdf-*'
+      - 'dbt-*'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_name || inputs.release_tag || github.ref }}
@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 180
     outputs:
       git_describe: ${{ steps.version.outputs.git_describe }}
+      commit: ${{ steps.version.outputs.commit }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,8 +50,8 @@ jobs:
         if: env.RELEASE_TAG != ''
         shell: bash
         run: |
-          if [[ $RELEASE_TAG != sdf-* ]]; then
-            echo "::error::Release tag '$RELEASE_TAG' must start with 'sdf-'. DuckDB reads tags that match 'v*.*.*' as its version."
+          if [[ $RELEASE_TAG != dbt-* ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' must start with 'dbt-'. DuckDB reads tags that match 'v*.*.*' as its version."
             exit 1
           fi
 
@@ -80,7 +81,9 @@ jobs:
       - name: Resolve DuckDB version
         id: version
         shell: bash
-        run: echo "git_describe=$(.github/static_lib/ci.sh describe)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "git_describe=$(.github/static_lib/ci.sh describe)" >> "$GITHUB_OUTPUT"
 
       - name: Build
         shell: bash
@@ -126,11 +129,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           GIT_DESCRIBE: ${{ needs.build.outputs.git_describe }}
+          COMMIT: ${{ needs.build.outputs.commit }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           tag_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null || true)
-          if [[ -n $tag_commit && $tag_commit != "$GITHUB_SHA" ]]; then
-            echo "::error::Tag $RELEASE_TAG points to $tag_commit, but this run built $GITHUB_SHA."
+          if [[ -n $tag_commit && $tag_commit != "$COMMIT" ]]; then
+            echo "::error::Tag $RELEASE_TAG points to $tag_commit, but this run built $COMMIT."
             exit 1
           fi
 
@@ -140,11 +144,11 @@ jobs:
             notes=$(printf '%s\n' \
               "Static DuckDB libraries that contain the internal C++ symbols." \
               "" \
-              "- Commit: $GITHUB_SHA" \
+              "- Commit: $COMMIT" \
               "- git describe: $GIT_DESCRIBE" \
               "- Workflow run: $RUN_URL" \
               "" \
               "Each zip file contains lib/, include/, and BUILD_INFO.txt." \
               "BUILD_INFO.txt gives the defines and the system libraries that a consumer must use.")
-            gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "$notes"
+            gh release create "$RELEASE_TAG" dist/* --target "$COMMIT" --title "$RELEASE_TAG" --notes "$notes"
           fi
